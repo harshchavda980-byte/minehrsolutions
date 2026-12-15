@@ -8,7 +8,30 @@ const path = require('path');
 const crypto = require('crypto');
 
 const app = express();
-app.use(cors());
+const defaultAllowedOrigins = [
+  'https://www.minehrsolutions.com',
+  'https://minehrsolutions.com',
+  'https://master.minehrsolutions.com',
+  'https://qa-master.minehrsolutions.com'
+];
+if (process.env.NODE_ENV !== 'production') {
+  defaultAllowedOrigins.push('http://localhost:3000', 'http://localhost:3002', 'http://127.0.0.1:3000', 'http://127.0.0.1:3002');
+}
+const envAllowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean)
+  : [];
+const allowedOrigins = [...new Set([...defaultAllowedOrigins, ...envAllowedOrigins])];
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origin not allowed by CORS'));
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']
+}));
 app.use(bodyParser.json());
 // Serve assets (css, js, images) from public
 app.use('/public', express.static(path.join(__dirname, 'public')));
@@ -52,7 +75,7 @@ const dbConfig = {
   host: process.env.DB_HOST || 'localhost',
   port: parseInt(process.env.DB_PORT || '3306'),
   user: process.env.DB_USER || 'root',
-  password: process.env.DB_PASSWORD || '',
+  password: process.env.DB_PASS || process.env.DB_PASSWORD || '',
   database: process.env.DB_NAME || 'minehr'
 };
 
@@ -960,13 +983,14 @@ app.post('/api/contact', async (req, res) => {
   if (!contact_number) return res.status(400).json({ error: 'Phone number is required' });
   if (!company) return res.status(400).json({ error: 'Company name is required' });
 
-  // Insert into DB (wrapped in try-catch/callback error check so database issues don't crash email delivery)
+  // Insert into DB — never report success if DB insert fails
   db.query(
     'INSERT INTO contacts (name, email, contact_number, company, message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())',
     [name, email, contact_number, company, message],
     async (err, result) => {
       if (err) {
-        console.warn('Database error (skipping database insert):', err.message);
+        console.error('Database error in /api/contact:', err.message);
+        return res.status(500).json({ success: false, error: 'Failed to save contact submission' });
       }
       
       // Send email notifications
@@ -1101,12 +1125,55 @@ app.post('/api/contact', async (req, res) => {
 
 /* ============================================================
    CSV EXPORT — Download all contact submissions as Excel/CSV
-   Visit: /api/export/contacts?key=minehr2025
+   Requires Super Admin JWT (Authorization: Bearer <token> or cookie)
    ============================================================ */
+function verifySuperAdminJwt(req) {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) return { error: 'Server authentication not configured', status: 500 };
+
+  let token = null;
+  const authHeader = req.headers && req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice(7).trim();
+  }
+  if (!token && req.headers && req.headers.cookie) {
+    const match = req.headers.cookie.split(';').map(s => s.trim()).find(s => s.startsWith('token='));
+    if (match) token = decodeURIComponent(match.slice(6));
+  }
+  if (!token) return { error: 'Unauthorized', status: 401 };
+
+  const parts = token.split('.');
+  if (parts.length !== 3) return { error: 'Invalid token', status: 401 };
+  const [headerB64, payloadB64, sigB64] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', secret)
+    .update(`${headerB64}.${payloadB64}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sigB64);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return { error: 'Invalid token', status: 401 };
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch (_) {
+    return { error: 'Invalid token', status: 401 };
+  }
+  if (payload.exp && Date.now() >= payload.exp * 1000) {
+    return { error: 'Token expired', status: 401 };
+  }
+  if (payload.role !== 'Super Admin') {
+    return { error: 'Forbidden: Super Admin access required', status: 403 };
+  }
+  return { user: payload };
+}
+
 app.get('/api/export/contacts', (req, res) => {
-  const EXPORT_KEY = process.env.EXPORT_KEY || 'minehr2025';
-  if (req.query.key !== EXPORT_KEY) {
-    return res.status(401).json({ error: 'Unauthorized. Provide ?key=<export_key>' });
+  const auth = verifySuperAdminJwt(req);
+  if (auth.error) {
+    return res.status(auth.status).json({ error: auth.error });
   }
 
   db.query('SELECT id, name, email, contact_number, company, message, created_at FROM contacts ORDER BY created_at DESC', (err, rows) => {
@@ -1135,6 +1202,16 @@ app.get('/api/export/contacts', (req, res) => {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send('\uFEFF' + csv); // BOM for Excel UTF-8 compatibility
+  });
+});
+
+app.get('/api/health', (req, res) => {
+  db.query('SELECT 1', (err) => {
+    if (err) {
+      console.error('Health check DB error:', err.message);
+      return res.status(503).json({ status: 'error', db: 'disconnected' });
+    }
+    return res.json({ status: 'ok', db: 'connected' });
   });
 });
 
