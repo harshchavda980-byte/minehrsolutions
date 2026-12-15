@@ -7,7 +7,30 @@ const multer = require('multer');
 const crypto = require('crypto');
 
 const app = express();
-app.use(cors());
+const defaultAllowedOrigins = [
+  'https://www.minehrsolutions.com',
+  'https://minehrsolutions.com',
+  'https://master.minehrsolutions.com',
+  'https://qa-master.minehrsolutions.com'
+];
+if (process.env.NODE_ENV !== 'production') {
+  defaultAllowedOrigins.push('http://localhost:3000', 'http://localhost:3002', 'http://127.0.0.1:3000', 'http://127.0.0.1:3002');
+}
+const envAllowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean)
+  : [];
+const allowedOrigins = [...new Set([...defaultAllowedOrigins, ...envAllowedOrigins])];
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origin not allowed by CORS'));
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']
+}));
 app.use(bodyParser.json());
 
 // Multer with memory storage (Vercel has read-only filesystem)
@@ -52,7 +75,7 @@ function getPool() {
       host: process.env.DB_HOST,
       port: parseInt(process.env.DB_PORT || '4000'),
       user: process.env.DB_USER,
-      password: process.env.DB_PASSWORD,
+      password: process.env.DB_PASS || process.env.DB_PASSWORD,
       database: process.env.DB_NAME || 'minehr',
       ssl: {
         minVersion: 'TLSv1.2',
@@ -138,7 +161,7 @@ app.post('/api/contact', async (req, res) => {
     return res.status(400).json({ error: 'Missing required fields' });
   }
 
-  // Insert into DB (wrapped in try-catch so database issues don't crash email delivery)
+  // Insert into DB — never report success if DB insert fails
   try {
     const db = getPool();
     await db.query(
@@ -146,7 +169,8 @@ app.post('/api/contact', async (req, res) => {
       [name, email, contact_number, company, message]
     );
   } catch (dbErr) {
-    console.warn('Database error (skipping database insert):', dbErr.message);
+    console.error('Database error in /api/contact:', dbErr.message);
+    return res.status(500).json({ success: false, error: 'Failed to save contact submission' });
   }
 
   // Send email notifications
@@ -488,10 +512,11 @@ app.post('/api/apply', upload.single('resume'), async (req, res) => {
 app.get('/api/health', async (req, res) => {
   try {
     const db = getPool();
-    const [rows] = await db.query('SELECT 1');
+    await db.query('SELECT 1');
     res.json({ status: 'ok', db: 'connected' });
   } catch (err) {
-    res.status(500).json({ status: 'error', db: err.message });
+    console.error('Health check DB error:', err.message);
+    res.status(503).json({ status: 'error', db: 'disconnected' });
   }
 });
 

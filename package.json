@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Node.js Express backend for MineHR website with MySQL and email integration",
   "main": "index.js",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "start": "node index.js"
   },
